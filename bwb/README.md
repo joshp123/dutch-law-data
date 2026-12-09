@@ -52,4 +52,4 @@ Illustrations referenced from the XML (`<illustratie>` images such as traffic si
 
 Requests to the repository are paced at 10 a second by default (`--rate`).
 
-If any file fails after retries, it is recorded in `errors.jsonl` and `state.json` marks `"complete": false` until a rerun fetches it.
+If a file fails after retries, it is recorded in `errors.jsonl` and `state.json` marks `"complete": false` until a rerun fetches it. A file the source itself does not serve (a dead link or redirect loop in the repository) is recorded there as `"unavailable": true` and counted in `unavailable_at_source`; every rerun tries it again.

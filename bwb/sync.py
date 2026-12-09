@@ -516,16 +516,20 @@ def download_files(
     last_state_ts = start_ts
 
     def fetch_one(url: str, dest: Path) -> tuple[int, dict[str, Any] | None]:
+        rel = f"{dest.parent.name}/{dest.name}"
         try:
             body = pool.get(url)
             if not body:
-                return 0, {"url": url, "dest": str(dest), "error": "empty response body"}
+                return 0, {"url": url, "dest": rel, "error": "empty response body"}
             write_atomic(dest, body)
             return len(body), None
         except InterruptedError:
             return 0, None
+        except PermanentHttpError as exc:
+            # The repository itself does not serve this file (dead link or redirect loop at the source).
+            return 0, {"url": url, "dest": rel, "error": str(exc), "unavailable": True}
         except Exception as exc:
-            return 0, {"url": url, "dest": str(dest), "error": str(exc)}
+            return 0, {"url": url, "dest": rel, "error": str(exc)}
 
     def maybe_checkpoint(force: bool = False) -> None:
         nonlocal last_log_ts, last_state_ts
@@ -673,11 +677,14 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 
         write_errors(errors_path, errors)
         present = skipped + downloaded
-        complete = (not stop_event.is_set()) and (len(errors) == 0) and (present == len(plan))
+        unavailable = sum(1 for e in errors if e.get("unavailable"))
+        failed = len(errors) - unavailable
+        complete = (not stop_event.is_set()) and failed == 0 and (present + unavailable == len(plan))
         state.update(
             {
                 "files_present": present,
-                "errors": len(errors),
+                "errors": failed,
+                "unavailable_at_source": unavailable,
                 "complete": complete,
                 "updated_at": utc_now_iso(),
             }
@@ -686,7 +693,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 
         log(
             f"Fetch {'complete' if complete else 'stopped/incomplete'}: "
-            f"{present:,}/{len(plan):,} files present ({downloaded:,} new, {skipped:,} skipped, {len(errors):,} errors), "
+            f"{present:,}/{len(plan):,} files present ({downloaded:,} new, {skipped:,} skipped, "
+            f"{failed:,} errors, {unavailable:,} not served by the source), "
             f"{unique_regs:,} regulations, {len(records):,} toestanden."
         )
         if stop_event.is_set():
@@ -826,9 +834,14 @@ def cmd_update(args: argparse.Namespace) -> int:
         present_total = sum(1 for _p, _u, dest in full_plan if dest.exists() and dest.stat().st_size > 0)
         unique_regs = len({r["bwb_id"] for r in all_records})
 
-        # Only advance sru_last_update if this update completed with zero errors
-        new_last_update = sru_last_update if (not errors and not stop_event.is_set()) else since
-        complete = (not stop_event.is_set()) and (len(errors) == 0) and (present_total == len(full_plan))
+        # Only advance sru_last_update if this update completed with zero retryable errors
+        unavailable = sum(1 for e in errors if e.get("unavailable"))
+        failed = len(errors) - unavailable
+        new_last_update = sru_last_update if (failed == 0 and not stop_event.is_set()) else since
+        missing_total = len(full_plan) - present_total
+        complete = (not stop_event.is_set()) and failed == 0 and missing_total <= max(
+            unavailable, state.get("unavailable_at_source", 0)
+        )
 
         state.update(
             {
@@ -840,7 +853,8 @@ def cmd_update(args: argparse.Namespace) -> int:
                 "unique_regulations": unique_regs,
                 "files_expected": len(full_plan),
                 "files_present": present_total,
-                "errors": len(errors),
+                "errors": failed,
+                "unavailable_at_source": missing_total if complete else unavailable,
                 "complete": complete,
                 "updated_at": utc_now_iso(),
             }
@@ -901,6 +915,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Catalog:        {len(records):,} toestanden across {len({r['bwb_id'] for r in records}):,} regulations")
     print(f"Files on disk:  {present:,}/{len(plan):,} ({missing:,} missing, {total_bytes / (1024**3):.2f} GiB)")
     print(f"Recorded errs:  {state.get('errors', 0)}")
+    unavailable = state.get("unavailable_at_source", 0)
+    print(f"Not served:     {unavailable} (files the source itself fails to serve; see errors.jsonl)")
 
     if not args.offline:
         pool = HttpPool(timeout=30)
@@ -927,7 +943,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         finally:
             pool.close_all()
 
-    return 0 if missing == 0 else 1
+    return 0 if missing <= unavailable else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
