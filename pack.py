@@ -81,7 +81,7 @@ def checkpoint_sqlite_files(data_dir: Path) -> None:
 def should_skip(name: str) -> bool:
     if name in SKIP_NAMES or name.startswith("._"):
         return True
-    return any(name.endswith(suf) for suf in SKIP_SUFFIXES)
+    return ".tmp." in name or any(name.endswith(suf) for suf in SKIP_SUFFIXES)
 
 
 def iter_files(data_dir: Path):

@@ -118,7 +118,7 @@ def sparql_query(query: str, timeout: int = 120) -> list[dict]:
     raise RuntimeError("SPARQL retries exhausted")
 
 
-def init_db(data_dir: Path, primary_lang: str) -> sqlite3.Connection:
+def init_db(data_dir: Path) -> sqlite3.Connection:
     data_dir.mkdir(parents=True, exist_ok=True)
     (data_dir / "cases").mkdir(exist_ok=True)
     conn = sqlite3.connect(data_dir / "index.sqlite")
@@ -173,11 +173,20 @@ def init_db(data_dir: Path, primary_lang: str) -> sqlite3.Connection:
             ("license", LICENSE_NAME),
             ("license_url", LICENSE_URL),
             ("attribution", ATTRIBUTION),
-            ("preferred_language", primary_lang),
         ],
     )
     conn.commit()
     return conn
+
+
+def preferred_language(conn: sqlite3.Connection, requested: str | None) -> str:
+    """A copy keeps the language it was first fetched in unless --lang says otherwise."""
+    if requested is None:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'preferred_language'").fetchone()
+        requested = row[0] if row else "eng"
+    set_meta(conn, "preferred_language", requested)
+    conn.commit()
+    return requested
 
 
 def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
@@ -738,13 +747,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Download and update EU court case law via Cellar & SPARQL.")
     parser.add_argument("command", choices=["fetch", "update", "status"], help="Action to perform")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help=f"Data directory (default: {DEFAULT_DATA_DIR})")
-    parser.add_argument("--lang", default="eng", help="Preferred ISO 639-2 language code (default: eng; falls back across EU languages)")
+    parser.add_argument("--lang", help="Preferred ISO 639-2 language code (default: the copy's own, else eng; falls back across EU languages)")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help=f"Concurrent download threads (default: {DEFAULT_WORKERS})")
     parser.add_argument("--rate", type=float, default=DEFAULT_RATE, help=f"Max Cellar requests/sec (default: {DEFAULT_RATE})")
     parser.add_argument("--retry-unavailable", action="store_true", help="Retry cases previously marked 404/406 unavailable")
     args = parser.parse_args()
 
-    conn = init_db(args.data_dir, args.lang)
+    conn = init_db(args.data_dir)
     try:
         if args.command == "status":
             show_status(conn, args.data_dir)
@@ -758,7 +767,7 @@ def main() -> int:
         ok, unavail, errs = download_pending(
             conn,
             args.data_dir,
-            primary_lang=args.lang,
+            primary_lang=preferred_language(conn, args.lang),
             workers=args.workers,
             rate=args.rate,
             retry_unavailable=args.retry_unavailable,
