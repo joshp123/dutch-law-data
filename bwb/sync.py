@@ -36,7 +36,7 @@ SRU_URL = "https://zoekservice.overheid.nl/sru/Search"
 SRU_PAGE_SIZE = 1000
 USER_AGENT = "dutch-law-data/1.0 (+https://wetten.overheid.nl open data mirror)"
 DEFAULT_WORKERS = 8
-DEFAULT_RATE = 30.0
+DEFAULT_RATE = 10.0
 REQUEST_TIMEOUT = 60
 MAX_RETRIES = 6
 

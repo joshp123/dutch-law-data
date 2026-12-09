@@ -48,4 +48,8 @@ Both `fetch` and `update` write every file atomically (`*.tmp.*` then `os.replac
       <BWB_ID>_<VER>.xml   # Consolidated legal text XML ("toestand", e.g. BWBR0005290_2026-12-09_0.xml)
 ```
 
+Illustrations referenced from the XML (`<illustratie>` images such as traffic signs) are not downloaded; the legal text, metadata and manifests are complete.
+
+Requests to the repository are paced at 10 a second by default (`--rate`).
+
 If any file fails after retries, it is recorded in `errors.jsonl` and `state.json` marks `"complete": false` until a rerun fetches it.
