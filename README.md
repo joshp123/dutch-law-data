@@ -46,5 +46,8 @@ To build a copy from nothing, use `fetch` instead of `update`. Both can be inter
 ## What is not here
 
 - Illustrations referenced from legislation (traffic signs and the like). The text and metadata are complete.
+- About 220 withdrawn regulations for which the Basiswettenbestand holds a metadata record but no text.
+- A handful of files the official repository itself fails to serve. Each dump lists them in `errors.jsonl`.
+- EU court decisions that the Publications Office holds without a digital text, mostly General Court decisions of 2010 to 2017.
 - Court decisions that are registered but were never published with a text.
 - EU legislation.
