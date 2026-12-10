@@ -35,6 +35,10 @@ from pathlib import Path
 SPARQL_ENDPOINT = "https://publications.europa.eu/webapi/rdf/sparql"
 CELLAR_CELEX_URL = "https://publications.europa.eu/resource/celex/{celex}"
 USER_AGENT = "dutch-law-data/1.0 (EU Publications Office Cellar sync)"
+ACCEPT_HTML = (
+    "application/xhtml+xml, text/html;q=0.9, "
+    "text/html;type=simplified;q=0.8, application/xhtml+xml;type=simplified;q=0.8"
+)
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent / "data"
 DEFAULT_WORKERS = 6
@@ -471,78 +475,301 @@ def detect_html_lang(body: bytes) -> str | None:
     return None
 
 
-def download_one(celex: str, data_dir: Path, accept_language: str, limiter: RateLimiter) -> dict:
-    url = CELLAR_CELEX_URL.format(celex=urllib.parse.quote(celex, safe="()"))
-    backoff = 2.0
-    last_err = None
-    last_code = None
+def parse_multiple_choice(html_bytes: bytes) -> list[list[tuple[int, str, str]]]:
+    """Parse Cellar's HTTP 300 HTML into manifestations of (stream_order, stream_name, url)."""
+    text = html_bytes.decode("utf-8", errors="replace")
+    manifestations: list[list[tuple[int, str, str]]] = []
+    blocks = re.split(r'<li\s+title="manifestation">', text)[1:]
+    if not blocks:
+        blocks = [text]
+    for block in blocks:
+        items: list[tuple[int, str, str]] = []
+        for idx, item_chunk in enumerate(re.split(r'<li\s+title="item">', block)[1:], 1):
+            href_m = re.search(r'href="(https?://[^"]+)"', item_chunk)
+            if not href_m:
+                continue
+            name_m = re.search(r'<li\s+title="stream_name">([^<]*)</li>', item_chunk)
+            order_m = re.search(r'<li\s+title="stream_order"[^>]*>(\d+)</li>', item_chunk)
+            order = int(order_m.group(1)) if order_m else idx
+            name = name_m.group(1).strip() if name_m else f"DOC_{order}"
+            items.append((order, name, href_m.group(1)))
+        if items:
+            items.sort(key=lambda t: (t[0], t[2]))
+            manifestations.append(items)
+    return manifestations
 
+
+def choose_manifestation(manifestations: list[list[tuple[int, str, str]]]) -> list[tuple[int, str, str]]:
+    """Pick one manifestation from HTTP 300 choices, preferring published ECR editions."""
+    for items in manifestations:
+        if any(name.upper().startswith("ECR") for _, name, _ in items):
+            return items
+    return manifestations[0]
+
+
+def merge_html_streams(streams: list[tuple[str, bytes]]) -> bytes:
+    """Combine ordered HTML/XHTML streams of one manifestation into a single HTML document."""
+    if len(streams) == 1:
+        return streams[0][1]
+    base = streams[0][1].decode("utf-8", errors="replace")
+    extra_parts: list[str] = []
+    for label, raw in streams[1:]:
+        part = raw.decode("utf-8", errors="replace")
+        body_m = re.search(r"<body\b[^>]*>(.*)</body>", part, re.IGNORECASE | re.DOTALL)
+        inner = body_m.group(1) if body_m else part
+        safe_label = re.sub(r'[^A-Za-z0-9._-]', "_", label)
+        extra_parts.append(f'\n<hr data-cellar-stream="{safe_label}"/>\n{inner}\n')
+    joined = "".join(extra_parts)
+    close_m = re.search(r"</body\s*>", base, re.IGNORECASE)
+    if close_m:
+        merged = base[: close_m.start()] + joined + base[close_m.start() :]
+    else:
+        merged = base + joined
+    return merged.encode("utf-8")
+
+
+def fetch_raw_url(
+    url: str,
+    headers: dict[str, str],
+    limiter: RateLimiter,
+    timeout: int = 45,
+) -> tuple[int, dict[str, str], bytes]:
+    """Fetch a URL once (with retries on transient 429/5xx/network errors). Returns (status, headers, body)."""
+    backoff = 2.0
+    last_code = 0
+    last_hdrs: dict[str, str] = {}
+    last_body = b""
     for attempt in range(1, MAX_RETRIES + 1):
         limiter.wait()
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "application/xhtml+xml, text/html;q=0.9",
-                "Accept-Language": accept_language,
-                "Accept-Encoding": "gzip",
-            },
-        )
+        req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read()
                 if resp.headers.get("Content-Encoding") == "gzip":
                     raw = gzip.decompress(raw)
-                ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                etag = resp.headers.get("ETag")
-                lang = (resp.headers.get("Content-Language") or "").strip().lower() or detect_html_lang(raw)
-                rel = case_relpath(celex)
-                dest = data_dir / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dest.with_suffix(".html.tmp")
-                with open(tmp, "wb") as fh:
-                    fh.write(raw)
-                os.replace(tmp, dest)
-                return {
-                    "celex": celex,
-                    "status": "ok",
-                    "http_status": resp.status,
-                    "content_type": ct,
-                    "content_lang": lang,
-                    "content_bytes": len(raw),
-                    "etag": etag,
-                    "file_path": rel,
-                    "error": None,
-                }
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, raw
         except urllib.error.HTTPError as exc:
             last_code = exc.code
-            last_err = f"HTTP {exc.code}"
-            if exc.code in (404, 406, 410):
-                return {
-                    "celex": celex,
-                    "status": "unavailable",
-                    "http_status": exc.code,
-                    "content_type": None,
-                    "content_lang": None,
-                    "content_bytes": None,
-                    "etag": None,
-                    "file_path": None,
-                    "error": last_err,
-                }
-            if exc.code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            last_hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            try:
+                last_body = exc.read()
+                if last_hdrs.get("content-encoding") == "gzip" and last_body:
+                    last_body = gzip.decompress(last_body)
+            except Exception:
+                last_body = b""
+            if exc.code in (300, 404, 406, 410):
+                return exc.code, last_hdrs, last_body
+            if exc.code == 500 and attempt < min(2, MAX_RETRIES):
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60.0)
+                continue
+            if exc.code in (429, 502, 503, 504) and attempt < MAX_RETRIES:
+                retry_after = last_hdrs.get("retry-after")
                 delay = float(retry_after) if retry_after and retry_after.isdigit() else backoff
                 time.sleep(delay)
                 backoff = min(backoff * 2, 60.0)
                 continue
-            break
+            return exc.code, last_hdrs, last_body
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt == MAX_RETRIES:
+                raise
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60.0)
+    return last_code, last_hdrs, last_body
+
+
+def fetch_items_merged(
+    items: list[tuple[int, str, str]],
+    limiter: RateLimiter,
+) -> tuple[bytes, str, str | None, str | None] | None:
+    """Download every ordered item stream of one manifestation and merge into one HTML document."""
+    streams: list[tuple[str, bytes]] = []
+    first_ct = "application/xhtml+xml"
+    first_lang = None
+    first_etag = None
+    item_headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Encoding": "gzip",
+    }
+    for idx, (order, name, item_url) in enumerate(items):
+        url = item_url.replace("http://", "https://", 1)
+        code, hdrs, raw = fetch_raw_url(url, item_headers, limiter)
+        if code != 200 or not raw:
+            return None
+        if idx == 0:
+            first_ct = (hdrs.get("content-type") or first_ct).split(";")[0].strip().lower()
+            first_lang = (hdrs.get("content-language") or "").strip().lower() or None
+            first_etag = hdrs.get("etag")
+        streams.append((name or f"DOC_{order}", raw))
+    merged = merge_html_streams(streams)
+    lang = first_lang or detect_html_lang(merged)
+    return merged, first_ct, lang, first_etag
+
+
+def fetch_via_sparql_items(
+    celex: str,
+    primary_lang: str,
+    limiter: RateLimiter,
+) -> tuple[bytes, str, str | None, str | None] | None:
+    """Fallback when Cellar negotiation returns 500: look up HTML/XHTML item URIs via SPARQL."""
+    safe_celex = celex.replace("\\", "\\\\").replace('"', '\\"')
+    query = f"""
+    PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
+    SELECT DISTINCT ?lang ?mtype ?manif ?item ?fname WHERE {{
+      ?work cdm:resource_legal_id_celex "{safe_celex}"^^<http://www.w3.org/2001/XMLSchema#string> .
+      ?expr cdm:expression_belongs_to_work ?work .
+      OPTIONAL {{ ?expr cdm:expression_uses_language ?lang }}
+      ?manif cdm:manifestation_manifests_expression ?expr .
+      ?manif cdm:manifestation_type ?mtype .
+      ?item cdm:item_belongs_to_manifestation ?manif .
+      OPTIONAL {{ ?item cdm:item_name ?fname }}
+      FILTER(STR(?mtype) IN ("xhtml", "html", "xhtml_simpl", "html_simpl"))
+    }}
+    """
+    rows = sparql_query(query)
+    if not rows:
+        return None
+
+    lang_order = [primary_lang.lower()] + [l for l in EU_LANGUAGES if l != primary_lang.lower()]
+    lang_rank = {l: i for i, l in enumerate(lang_order)}
+    mtype_rank = {"xhtml": 0, "html": 1, "xhtml_simpl": 2, "html_simpl": 3}
+
+    by_manif: dict[str, tuple[int, int, str, list[tuple[int, str, str]]]] = {}
+    for r in rows:
+        manif = r["manif"]["value"]
+        item_url = r["item"]["value"]
+        lang = r.get("lang", {}).get("value", "").rsplit("/", 1)[-1].lower()
+        mtype = r["mtype"]["value"].lower()
+        fname = r.get("fname", {}).get("value", "") or item_url.rsplit("/", 1)[-1]
+        doc_m = re.search(r"/DOC_(\d+)$", item_url)
+        order = int(doc_m.group(1)) if doc_m else 1
+        if manif not in by_manif:
+            by_manif[manif] = (
+                lang_rank.get(lang, len(lang_order)),
+                mtype_rank.get(mtype, 9),
+                lang,
+                [],
+            )
+        by_manif[manif][3].append((order, fname, item_url))
+
+    candidates = sorted(by_manif.values(), key=lambda x: (x[0], x[1]))
+    for _, _, lang, items in candidates:
+        items.sort(key=lambda t: (t[0], t[2]))
+        res = fetch_items_merged(items, limiter)
+        if res is not None:
+            raw, ct, detected_lang, etag = res
+            return raw, ct, detected_lang or lang or None, etag
+    return None
+
+
+def save_case_html(
+    celex: str,
+    data_dir: Path,
+    raw: bytes,
+    ct: str,
+    lang: str | None,
+    etag: str | None,
+    http_status: int = 200,
+) -> dict:
+    rel = case_relpath(celex)
+    dest = data_dir / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".html.tmp")
+    with open(tmp, "wb") as fh:
+        fh.write(raw)
+    os.replace(tmp, dest)
+    return {
+        "celex": celex,
+        "status": "ok",
+        "http_status": http_status,
+        "content_type": ct,
+        "content_lang": lang or detect_html_lang(raw),
+        "content_bytes": len(raw),
+        "etag": etag,
+        "file_path": rel,
+        "error": None,
+    }
+
+
+def download_one(
+    celex: str,
+    cellar_uri: str | None,
+    data_dir: Path,
+    primary_lang: str,
+    accept_language: str,
+    limiter: RateLimiter,
+) -> dict:
+    neg_headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": ACCEPT_HTML,
+        "Accept-Language": accept_language,
+        "Accept-Encoding": "gzip",
+    }
+    urls = [CELLAR_CELEX_URL.format(celex=urllib.parse.quote(celex, safe=""))]
+    if cellar_uri:
+        urls.append(cellar_uri.replace("http://", "https://", 1))
+
+    last_code: int | None = None
+    last_err: str | None = None
+    saw_500 = False
+
+    for url in urls:
+        try:
+            code, hdrs, raw = fetch_raw_url(url, neg_headers, limiter)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_err = str(exc)
-            if attempt < MAX_RETRIES:
-                time.sleep(backoff)
-                backoff = min(backoff * 2, 60.0)
-                continue
+            continue
+
+        last_code = code
+        last_err = f"HTTP {code}"
+
+        if code == 200:
+            ct = (hdrs.get("content-type") or "").split(";")[0].strip().lower()
+            lang = (hdrs.get("content-language") or "").strip().lower() or None
+            return save_case_html(celex, data_dir, raw, ct, lang, hdrs.get("etag"), 200)
+
+        if code == 300:
+            manifestations = parse_multiple_choice(raw)
+            if manifestations:
+                chosen = choose_manifestation(manifestations)
+                res = fetch_items_merged(chosen, limiter)
+                if res is not None:
+                    merged, ct, lang, etag = res
+                    return save_case_html(celex, data_dir, merged, ct, lang, etag, 200)
+            last_err = "HTTP 300 unresolved"
             break
+
+        if code == 500:
+            saw_500 = True
+            break
+
+        if code not in (404, 406, 410):
+            break
+
+    # Cellar content negotiation occasionally throws HTTP 500 (Java bug) even when
+    # HTML/XHTML items exist; bypass negotiation via direct SPARQL item lookup.
+    if saw_500:
+        try:
+            res = fetch_via_sparql_items(celex, primary_lang, limiter)
+            if res is not None:
+                raw, ct, lang, etag = res
+                return save_case_html(celex, data_dir, raw, ct, lang, etag, 200)
+        except Exception as exc:
+            last_err = f"HTTP 500; SPARQL fallback failed: {exc}"
+
+    if last_code in (404, 406, 410):
+        return {
+            "celex": celex,
+            "status": "unavailable",
+            "http_status": last_code,
+            "content_type": None,
+            "content_lang": None,
+            "content_bytes": None,
+            "etag": None,
+            "file_path": None,
+            "error": last_err,
+        }
 
     return {
         "celex": celex,
@@ -576,13 +803,12 @@ def download_pending(
 
     statuses = ("pending", "error", "unavailable") if retry_unavailable else ("pending", "error")
     placeholders = ",".join("?" for _ in statuses)
-    pending = [
-        r[0]
-        for r in conn.execute(
-            f"SELECT celex FROM cases WHERE status IN ({placeholders}) ORDER BY decision_date DESC, celex DESC",
+    pending = list(
+        conn.execute(
+            f"SELECT celex, cellar_uri FROM cases WHERE status IN ({placeholders}) ORDER BY decision_date DESC, celex DESC",
             statuses,
         )
-    ]
+    )
     if not pending:
         print("No pending cases to download.", flush=True)
         return 0, 0, 0
@@ -632,10 +858,10 @@ def download_pending(
         def submit_more() -> None:
             while len(in_flight) < max_in_flight:
                 try:
-                    c = next(it)
+                    c, uri = next(it)
                 except StopIteration:
                     break
-                in_flight.add(pool.submit(download_one, c, data_dir, accept_language, limiter))
+                in_flight.add(pool.submit(download_one, c, uri, data_dir, primary_lang, accept_language, limiter))
 
         submit_more()
         try:
