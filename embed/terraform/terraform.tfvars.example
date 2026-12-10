@@ -1,0 +1,15 @@
+# Copy to terraform.tfvars and adjust as needed before running `tofu apply`.
+
+aws_region   = "eu-central-1"
+project_name = "dutch-law-embed"
+
+# Up to 16 parallel g6.xlarge / g5.xlarge Spot instances (4 vCPUs each).
+max_vcpus = 64
+
+# Default preset baked into the job definition (overridable per `embed.batch submit`).
+default_model = "harrier-0.6b"
+
+# Optional: set an email address to enable daily ($50) and monthly ($150) AWS Budget alerts.
+alert_email        = ""
+daily_budget_usd   = 50
+monthly_budget_usd = 150

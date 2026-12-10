@@ -11,9 +11,14 @@ Data directory layout:
       xml/<year>/<ECLI>.xml Full open-rechtspraak XML (colons replaced by underscores)
 
 Usage:
-    python3 rechtspraak/sync.py fetch  [--data-dir data/rechtspraak]
-    python3 rechtspraak/sync.py update [--data-dir data/rechtspraak]
-    python3 rechtspraak/sync.py status [--data-dir data/rechtspraak] [--verify]
+    python3 rechtspraak/sync.py fetch           [--data-dir data/rechtspraak] [--purge-withdrawn]
+    python3 rechtspraak/sync.py update          [--data-dir data/rechtspraak] [--purge-withdrawn]
+    python3 rechtspraak/sync.py status          [--data-dir data/rechtspraak] [--verify] [--offline]
+    python3 rechtspraak/sync.py purge-withdrawn [--data-dir data/rechtspraak]
+
+Withdrawn decisions are marked status='withdrawn' and their local XML files are
+retained by default; pass --purge-withdrawn (or run purge-withdrawn) to delete
+withdrawn XML files while keeping tombstone rows in index.sqlite.
 
 Python 3.10+ standard library only. Safe to interrupt (SIGINT/SIGTERM) and rerun.
 """
@@ -65,12 +70,19 @@ CREATE TABLE IF NOT EXISTS decisions (
     has_doc         INTEGER,
     seen_run        INTEGER NOT NULL DEFAULT 0,
     failed_at       TEXT,
-    last_error      TEXT
+    last_error      TEXT,
+    status          TEXT NOT NULL DEFAULT 'active',
+    withdrawn_at    TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_decisions_pending
     ON decisions(ecli)
-    WHERE fetched_updated IS NULL OR fetched_updated != updated;
+    WHERE status = 'active'
+      AND (fetched_updated IS NULL OR fetched_updated != updated);
+
+CREATE INDEX IF NOT EXISTS idx_decisions_withdrawn
+    ON decisions(ecli)
+    WHERE status = 'withdrawn';
 
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -314,6 +326,31 @@ def parse_atom_feed(xml_bytes: bytes) -> tuple[int, str | None, list[tuple[str, 
     return total, feed_updated, entries
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently upgrade pre-revocation index.sqlite databases in place."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'"
+    ).fetchone()
+    if not exists:
+        return
+
+    cols = _table_columns(conn, "decisions")
+    if "status" not in cols:
+        conn.execute("ALTER TABLE decisions ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+    if "withdrawn_at" not in cols:
+        conn.execute("ALTER TABLE decisions ADD COLUMN withdrawn_at TEXT")
+
+    idx_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_decisions_pending'"
+    ).fetchone()
+    if idx_row and idx_row[0] and "status" not in idx_row[0]:
+        conn.execute("DROP INDEX idx_decisions_pending")
+
+
 def open_db(data_dir: Path, readonly: bool = False) -> sqlite3.Connection:
     db_path = data_dir / "index.sqlite"
     if readonly:
@@ -324,6 +361,7 @@ def open_db(data_dir: Path, readonly: bool = False) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30.0)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    _migrate_schema(conn)
     conn.executescript(SCHEMA)
     conn.executemany(
         "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
@@ -410,26 +448,63 @@ def iter_search_pages(
         offset += max(1, len(entries) - PAGE_OVERLAP)
 
 
-def remove_eclis(conn: sqlite3.Connection, xml_dir: Path, eclis: set[str]) -> int:
-    """Delete XML files and database rows for withdrawn or replaced ECLIs."""
+def mark_withdrawn(
+    conn: sqlite3.Connection,
+    eclis: set[str],
+    withdrawn_at: str | None = None,
+) -> int:
+    """Mark decisions as withdrawn while retaining their rows and local XML files."""
     if not eclis:
         return 0
-    removed = 0
+    ts = withdrawn_at or utc_now_iso()
+    marked = 0
     for ecli in sorted(eclis):
+        cur = conn.execute(
+            """UPDATE decisions
+               SET status = 'withdrawn',
+                   withdrawn_at = COALESCE(withdrawn_at, ?),
+                   failed_at = NULL,
+                   last_error = NULL
+               WHERE ecli = ? AND status != 'withdrawn'""",
+            (ts, ecli),
+        )
+        if cur.rowcount:
+            marked += 1
+    conn.commit()
+    return marked
+
+
+def purge_withdrawn(conn: sqlite3.Connection, xml_dir: Path) -> int:
+    """Delete local XML files for withdrawn decisions while keeping tombstone rows."""
+    rows = conn.execute(
+        "SELECT ecli, has_doc FROM decisions WHERE status = 'withdrawn'"
+    ).fetchall()
+    if not rows:
+        return 0
+    purged_files = 0
+    updated_rows = 0
+    for ecli, has_doc in rows:
         path = ecli_to_path(xml_dir, ecli)
         try:
             path.unlink()
+            purged_files += 1
         except FileNotFoundError:
             pass
-        cur = conn.execute("DELETE FROM decisions WHERE ecli = ?", (ecli,))
-        if cur.rowcount:
-            removed += 1
-    conn.commit()
-    return removed
+        if has_doc != 0:
+            conn.execute("UPDATE decisions SET has_doc = 0 WHERE ecli = ?", (ecli,))
+            updated_rows += 1
+    if updated_rows:
+        conn.commit()
+    return purged_files
 
 
-def full_index_scan(conn: sqlite3.Connection, xml_dir: Path, client: RechtspraakClient) -> None:
-    """Index every ECLI that currently has a full-text document (return=DOC) and prune withdrawals."""
+def full_index_scan(
+    conn: sqlite3.Connection,
+    xml_dir: Path,
+    client: RechtspraakClient,
+    purge: bool = False,
+) -> None:
+    """Index every ECLI that currently has a full-text document (return=DOC) and mark withdrawals."""
     in_progress = get_state(conn, "index_in_progress")
     if in_progress:
         run_id = int(in_progress)
@@ -448,13 +523,25 @@ def full_index_scan(conn: sqlite3.Connection, xml_dir: Path, client: Rechtspraak
         log.info("Starting full index scan (run %d)", run_id)
 
     upsert_sql = """
-        INSERT INTO decisions (ecli, updated, seen_run)
-        VALUES (?, ?, ?)
+        INSERT INTO decisions (ecli, updated, seen_run, status, withdrawn_at)
+        VALUES (?, ?, ?, 'active', NULL)
         ON CONFLICT(ecli) DO UPDATE SET
-            updated    = excluded.updated,
-            seen_run   = excluded.seen_run,
-            failed_at  = CASE WHEN decisions.updated != excluded.updated THEN NULL ELSE decisions.failed_at END,
-            last_error = CASE WHEN decisions.updated != excluded.updated THEN NULL ELSE decisions.last_error END
+            updated         = excluded.updated,
+            seen_run        = excluded.seen_run,
+            status          = 'active',
+            withdrawn_at    = NULL,
+            fetched_updated = CASE
+                WHEN decisions.status = 'withdrawn' THEN NULL
+                ELSE decisions.fetched_updated
+            END,
+            failed_at       = CASE
+                WHEN decisions.status = 'withdrawn' OR decisions.updated != excluded.updated THEN NULL
+                ELSE decisions.failed_at
+            END,
+            last_error      = CASE
+                WHEN decisions.status = 'withdrawn' OR decisions.updated != excluded.updated THEN NULL
+                ELSE decisions.last_error
+            END
     """
 
     remote_total = 0
@@ -496,13 +583,21 @@ def full_index_scan(conn: sqlite3.Connection, xml_dir: Path, client: Rechtspraak
     if tail_count:
         log.info("Tail catch-up indexed %d recently modified entries", tail_count)
 
-    # Reconcile: any previously indexed ECLI not seen in this complete scan has been withdrawn.
+    # Reconcile: any active ECLI not seen in this complete scan has been withdrawn.
     withdrawn = {
-        row[0] for row in conn.execute("SELECT ecli FROM decisions WHERE seen_run != ?", (run_id,))
+        row[0]
+        for row in conn.execute(
+            "SELECT ecli FROM decisions WHERE status = 'active' AND seen_run != ?",
+            (run_id,),
+        )
     }
     if withdrawn:
-        removed = remove_eclis(conn, xml_dir, withdrawn)
-        log.info("Removed %d withdrawn/replaced decisions no longer in return=DOC", removed)
+        marked = mark_withdrawn(conn, withdrawn)
+        log.info("Marked %d withdrawn/replaced decisions no longer in return=DOC", marked)
+    if purge:
+        purged = purge_withdrawn(conn, xml_dir)
+        if purged:
+            log.info("Purged %d local XML files for withdrawn decisions", purged)
 
     if max_updated:
         set_state(conn, "last_sync_utc", max_updated)
@@ -515,14 +610,26 @@ def full_index_scan(conn: sqlite3.Connection, xml_dir: Path, client: Rechtspraak
     del_state(conn, "index_run_start_utc")
     conn.commit()
 
-    db_total = conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
+    active_total = conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'active'").fetchone()[0]
+    withdrawn_total = conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'withdrawn'").fetchone()[0]
     pending = conn.execute(
-        "SELECT COUNT(*) FROM decisions WHERE fetched_updated IS NULL OR fetched_updated != updated"
+        "SELECT COUNT(*) FROM decisions WHERE status = 'active' AND (fetched_updated IS NULL OR fetched_updated != updated)"
     ).fetchone()[0]
-    log.info("Full index complete: %d in index (remote reported %d), %d pending download", db_total, remote_total, pending)
+    log.info(
+        "Full index complete: %d active, %d withdrawn (remote reported %d), %d pending download",
+        active_total,
+        withdrawn_total,
+        remote_total,
+        pending,
+    )
 
 
-def incremental_index_update(conn: sqlite3.Connection, xml_dir: Path, client: RechtspraakClient) -> None:
+def incremental_index_update(
+    conn: sqlite3.Connection,
+    xml_dir: Path,
+    client: RechtspraakClient,
+    purge: bool = False,
+) -> None:
     """Apply additions, modifications, and withdrawals since last_sync_utc."""
     last_sync = get_state(conn, "last_sync_utc")
     if not last_sync:
@@ -532,12 +639,14 @@ def incremental_index_update(conn: sqlite3.Connection, xml_dir: Path, client: Re
     log.info("Checking Rechtspraak updates since %s Europe/Amsterdam (watermark %s)", since_param, last_sync)
 
     # Pass 1: all modified entries (without return=DOC) so we receive deleted="doc" / deleted="ecli"
-    # tombstones as well as any previously downloaded decision that silently lost its document.
+    # tombstones as well as any previously active decision that silently lost its document.
     deleted_eclis: set[str] = set()
     touched_local_eclis: set[str] = set()
     pass1_max_upd = ""
 
-    existing_eclis = {row[0] for row in conn.execute("SELECT ecli FROM decisions")}
+    active_eclis = {
+        row[0] for row in conn.execute("SELECT ecli FROM decisions WHERE status = 'active'")
+    }
 
     for _offset, total, _feed_upd, entries in iter_search_pages(client, [("modified", since_param)]):
         for ecli, upd, deleted in entries:
@@ -545,25 +654,37 @@ def incremental_index_update(conn: sqlite3.Connection, xml_dir: Path, client: Re
                 pass1_max_upd = upd
             if deleted in ("doc", "ecli"):
                 deleted_eclis.add(ecli)
-            elif ecli in existing_eclis:
+            elif ecli in active_eclis:
                 touched_local_eclis.add(ecli)
         if total:
             log.debug("All-changes feed total=%d", total)
 
     # Pass 2: live return=DOC modified entries (run second so anything republished between
-    # Pass 1 and Pass 2 is kept rather than deleted).
+    # Pass 1 and Pass 2 is kept or re-activated rather than marked withdrawn).
     live_doc_eclis: set[str] = set()
     pass2_max_upd = ""
     new_or_changed = 0
     current_run = int(get_state(conn, "full_index_run", "0") or "0")
 
     upsert_sql = """
-        INSERT INTO decisions (ecli, updated, seen_run)
-        VALUES (?, ?, ?)
+        INSERT INTO decisions (ecli, updated, seen_run, status, withdrawn_at)
+        VALUES (?, ?, ?, 'active', NULL)
         ON CONFLICT(ecli) DO UPDATE SET
-            updated    = excluded.updated,
-            failed_at  = CASE WHEN decisions.updated != excluded.updated THEN NULL ELSE decisions.failed_at END,
-            last_error = CASE WHEN decisions.updated != excluded.updated THEN NULL ELSE decisions.last_error END
+            updated         = excluded.updated,
+            status          = 'active',
+            withdrawn_at    = NULL,
+            fetched_updated = CASE
+                WHEN decisions.status = 'withdrawn' THEN NULL
+                ELSE decisions.fetched_updated
+            END,
+            failed_at       = CASE
+                WHEN decisions.status = 'withdrawn' OR decisions.updated != excluded.updated THEN NULL
+                ELSE decisions.failed_at
+            END,
+            last_error      = CASE
+                WHEN decisions.status = 'withdrawn' OR decisions.updated != excluded.updated THEN NULL
+                ELSE decisions.last_error
+            END
     """
 
     for _offset, _total, _feed_upd, entries in iter_search_pages(
@@ -579,10 +700,14 @@ def incremental_index_update(conn: sqlite3.Connection, xml_dir: Path, client: Re
         new_or_changed += len(rows)
         conn.commit()
 
-    # Anything flagged deleted, or previously in our corpus and modified in Pass 1 but absent from
-    # Pass 2 (return=DOC), no longer has a full-text document.
-    to_remove = ((deleted_eclis | touched_local_eclis) & existing_eclis) - live_doc_eclis
-    removed = remove_eclis(conn, xml_dir, to_remove)
+    # Anything flagged deleted, or previously active in our corpus and modified in Pass 1 but
+    # absent from Pass 2 (return=DOC), no longer has a full-text document.
+    to_withdraw = ((deleted_eclis | touched_local_eclis) & active_eclis) - live_doc_eclis
+    marked = mark_withdrawn(conn, to_withdraw)
+    if purge:
+        purged = purge_withdrawn(conn, xml_dir)
+        if purged:
+            log.info("Purged %d local XML files for withdrawn decisions", purged)
 
     # Advance watermark conservatively to the earlier of Pass 1 and Pass 2 max timestamps.
     candidates = [t for t in (pass1_max_upd, pass2_max_upd) if t]
@@ -593,12 +718,12 @@ def incremental_index_update(conn: sqlite3.Connection, xml_dir: Path, client: Re
     conn.commit()
 
     pending = conn.execute(
-        "SELECT COUNT(*) FROM decisions WHERE fetched_updated IS NULL OR fetched_updated != updated"
+        "SELECT COUNT(*) FROM decisions WHERE status = 'active' AND (fetched_updated IS NULL OR fetched_updated != updated)"
     ).fetchone()[0]
     log.info(
-        "Update index complete: %d live-doc entries scanned, %d withdrawn/replaced removed, %d pending download (watermark %s)",
+        "Update index complete: %d live-doc entries scanned, %d marked withdrawn, %d pending download (watermark %s)",
         new_or_changed,
-        removed,
+        marked,
         pending,
         get_state(conn, "last_sync_utc"),
     )
@@ -609,7 +734,8 @@ def _fetch_one_decision(
 ) -> tuple[str, str, str, str | None]:
     """Download one decision XML and atomically save it if it contains full text.
 
-    Returns (ecli, updated, outcome, error) where outcome is 'ok', 'no_doc', or 'error'.
+    Returns (ecli, updated, outcome, error) where outcome is 'ok', 'withdrawn',
+    'no_doc', 'stopped', or 'error'. Existing local XML files are never unlinked here.
     """
     try:
         status, body = client.get(CONTENT_PATH, params={"id": ecli})
@@ -619,12 +745,7 @@ def _fetch_one_decision(
         return ecli, updated, "error", str(exc)
 
     if status in (404, 410):
-        path = ecli_to_path(xml_dir, ecli)
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-        return ecli, updated, "no_doc", f"HTTP {status}"
+        return ecli, updated, "withdrawn", f"HTTP {status}"
 
     try:
         has_text = xml_has_full_text(body)
@@ -633,10 +754,8 @@ def _fetch_one_decision(
 
     path = ecli_to_path(xml_dir, ecli)
     if not has_text:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+        if path.exists():
+            return ecli, updated, "withdrawn", "Document text removed (metadata only)"
         return ecli, updated, "no_doc", None
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -654,22 +773,25 @@ def download_pending(
     workers: int,
     stop_event: threading.Event,
     retry_failed: bool = False,
+    purge: bool = False,
 ) -> None:
-    """Download all decisions that are missing or whose remote updated timestamp changed."""
+    """Download all active decisions that are missing or whose remote updated timestamp changed."""
     xml_dir.mkdir(parents=True, exist_ok=True)
 
     if retry_failed:
         conn.execute(
             """UPDATE decisions
                SET failed_at = NULL, last_error = NULL
-               WHERE (fetched_updated IS NULL OR fetched_updated != updated)
+               WHERE status = 'active'
+                 AND (fetched_updated IS NULL OR fetched_updated != updated)
                  AND failed_at IS NOT NULL"""
         )
         conn.commit()
 
     total_pending = conn.execute(
         """SELECT COUNT(*) FROM decisions
-           WHERE (fetched_updated IS NULL OR fetched_updated != updated)
+           WHERE status = 'active'
+             AND (fetched_updated IS NULL OR fetched_updated != updated)
              AND failed_at IS NULL"""
     ).fetchone()[0]
 
@@ -680,6 +802,7 @@ def download_pending(
     log.info("Downloading %d pending decisions (%d workers, target %.1f req/s)", total_pending, workers, client.limiter.base_rate)
 
     done_ok = 0
+    done_withdrawn = 0
     done_no_doc = 0
     done_err = 0
     since_commit = 0
@@ -691,7 +814,8 @@ def download_pending(
         while not stop_event.is_set():
             rows = conn.execute(
                 """SELECT ecli, updated FROM decisions
-                   WHERE (fetched_updated IS NULL OR fetched_updated != updated)
+                   WHERE status = 'active'
+                     AND (fetched_updated IS NULL OR fetched_updated != updated)
                      AND failed_at IS NULL
                    ORDER BY ecli
                    LIMIT ?""",
@@ -722,6 +846,18 @@ def download_pending(
                             (upd, ecli),
                         )
                         done_ok += 1
+                    elif outcome == "withdrawn":
+                        conn.execute(
+                            """UPDATE decisions
+                               SET status = 'withdrawn',
+                                   withdrawn_at = COALESCE(withdrawn_at, ?),
+                                   has_doc = CASE WHEN has_doc = 1 THEN 1 ELSE 0 END,
+                                   failed_at = NULL,
+                                   last_error = ?
+                               WHERE ecli = ?""",
+                            (utc_now_iso(), err, ecli),
+                        )
+                        done_withdrawn += 1
                     elif outcome == "no_doc":
                         conn.execute(
                             "UPDATE decisions SET fetched_updated = ?, has_doc = 0, failed_at = NULL, last_error = ? WHERE ecli = ?",
@@ -748,16 +884,17 @@ def download_pending(
                 if now - last_log >= 60.0:
                     conn.commit()
                     since_commit = 0
-                    processed = done_ok + done_no_doc + done_err
+                    processed = done_ok + done_withdrawn + done_no_doc + done_err
                     elapsed = max(1e-6, now - t_start)
                     rate = processed / elapsed
                     remaining = max(0, total_pending - processed)
                     eta_h = (remaining / rate / 3600.0) if rate > 0 else 0.0
                     log.info(
-                        "Progress: %d / %d (ok=%d, no_doc=%d, err=%d) | %.2f/s | target=%.1f/s | ETA %.1fh",
+                        "Progress: %d / %d (ok=%d, withdrawn=%d, no_doc=%d, err=%d) | %.2f/s | target=%.1f/s | ETA %.1fh",
                         processed,
                         total_pending,
                         done_ok,
+                        done_withdrawn,
                         done_no_doc,
                         done_err,
                         rate,
@@ -769,11 +906,17 @@ def download_pending(
             conn.commit()
             since_commit = 0
 
+    if purge and done_withdrawn:
+        purged = purge_withdrawn(conn, xml_dir)
+        if purged:
+            log.info("Purged %d local XML files for withdrawn decisions", purged)
+
     elapsed = max(1e-6, time.monotonic() - t_start)
-    processed = done_ok + done_no_doc + done_err
+    processed = done_ok + done_withdrawn + done_no_doc + done_err
     log.info(
-        "Download pass finished: %d ok, %d no_doc, %d failed in %.1fs (%.2f/s)%s",
+        "Download pass finished: %d ok, %d withdrawn, %d no_doc, %d failed in %.1fs (%.2f/s)%s",
         done_ok,
+        done_withdrawn,
         done_no_doc,
         done_err,
         elapsed,
@@ -783,16 +926,47 @@ def download_pending(
 
 
 def show_status(conn: sqlite3.Connection, xml_dir: Path, verify: bool, offline: bool = False) -> None:
-    row = conn.execute(
-        """SELECT
-            COUNT(*) AS total,
-            SUM(CASE WHEN has_doc = 1 AND fetched_updated = updated THEN 1 ELSE 0 END) AS current_doc,
-            SUM(CASE WHEN has_doc = 0 AND fetched_updated = updated THEN 1 ELSE 0 END) AS no_doc,
-            SUM(CASE WHEN (fetched_updated IS NULL OR fetched_updated != updated) AND failed_at IS NULL THEN 1 ELSE 0 END) AS pending,
-            SUM(CASE WHEN (fetched_updated IS NULL OR fetched_updated != updated) AND failed_at IS NOT NULL THEN 1 ELSE 0 END) AS failed
-           FROM decisions"""
-    ).fetchone()
-    total, current_doc, no_doc, pending, failed = (x or 0 for x in row)
+    has_status = "status" in _table_columns(conn, "decisions")
+    if has_status:
+        row = conn.execute(
+            """SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_total,
+                SUM(CASE WHEN status = 'active' AND has_doc = 1 AND fetched_updated = updated THEN 1 ELSE 0 END) AS current_doc,
+                SUM(CASE WHEN status = 'active' AND has_doc = 0 AND fetched_updated = updated THEN 1 ELSE 0 END) AS no_doc,
+                SUM(CASE WHEN status = 'active' AND (fetched_updated IS NULL OR fetched_updated != updated) AND failed_at IS NULL THEN 1 ELSE 0 END) AS pending,
+                SUM(CASE WHEN status = 'active' AND (fetched_updated IS NULL OR fetched_updated != updated) AND failed_at IS NOT NULL THEN 1 ELSE 0 END) AS failed,
+                SUM(CASE WHEN status = 'withdrawn' THEN 1 ELSE 0 END) AS withdrawn_total,
+                SUM(CASE WHEN status = 'withdrawn' AND has_doc = 1 THEN 1 ELSE 0 END) AS withdrawn_retained,
+                SUM(CASE WHEN status = 'withdrawn' AND (has_doc IS NULL OR has_doc = 0) THEN 1 ELSE 0 END) AS withdrawn_purged
+               FROM decisions"""
+        ).fetchone()
+        (
+            total,
+            active_total,
+            current_doc,
+            no_doc,
+            pending,
+            failed,
+            withdrawn_total,
+            withdrawn_retained,
+            withdrawn_purged,
+        ) = (x or 0 for x in row)
+    else:
+        row = conn.execute(
+            """SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN has_doc = 1 AND fetched_updated = updated THEN 1 ELSE 0 END) AS current_doc,
+                SUM(CASE WHEN has_doc = 0 AND fetched_updated = updated THEN 1 ELSE 0 END) AS no_doc,
+                SUM(CASE WHEN (fetched_updated IS NULL OR fetched_updated != updated) AND failed_at IS NULL THEN 1 ELSE 0 END) AS pending,
+                SUM(CASE WHEN (fetched_updated IS NULL OR fetched_updated != updated) AND failed_at IS NOT NULL THEN 1 ELSE 0 END) AS failed
+               FROM decisions"""
+        ).fetchone()
+        total, current_doc, no_doc, pending, failed = (x or 0 for x in row)
+        active_total = total
+        withdrawn_total = 0
+        withdrawn_retained = 0
+        withdrawn_purged = 0
 
     live_total: str | None = None
     if not offline:
@@ -816,16 +990,17 @@ def show_status(conn: sqlite3.Connection, xml_dir: Path, verify: bool, offline: 
         print(f"  Live source now:  {live_total} (return=DOC)")
     if get_state(conn, "index_in_progress"):
         print(f"  Index in flight:  run {get_state(conn, 'index_in_progress')} at offset {get_state(conn, 'index_offset', '0')}")
-    print(f"  Indexed ECLIs:    {total:,}")
-    print(f"  Downloaded (XML): {current_doc:,}")
+    print(f"  Indexed ECLIs:    {total:,} (active: {active_total:,}, withdrawn: {withdrawn_total:,})")
+    print(f"  Active (XML):     {current_doc:,}")
     print(f"  No full text:     {no_doc:,}")
     print(f"  Pending:          {pending:,}")
     print(f"  Failed:           {failed:,}")
+    print(f"  Withdrawn:        {withdrawn_total:,} (retained XML: {withdrawn_retained:,}, purged/no XML: {withdrawn_purged:,})")
 
     if verify:
         expected = {
             ecli_rel_path(r[0])
-            for r in conn.execute("SELECT ecli FROM decisions WHERE has_doc = 1 AND fetched_updated = updated")
+            for r in conn.execute("SELECT ecli FROM decisions WHERE has_doc = 1")
         }
         on_disk: set[str] = set()
         total_bytes = 0
@@ -866,6 +1041,11 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--rate", type=float, default=DEFAULT_RATE, help=f"Max requests/second (default: {DEFAULT_RATE}, API cap: 10)")
         p.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help=f"Concurrent download workers (default: {DEFAULT_WORKERS})")
         p.add_argument("--retry-failed", action="store_true", help="Retry previously failed downloads")
+        p.add_argument(
+            "--purge-withdrawn",
+            action="store_true",
+            help="Delete local XML files for withdrawn decisions while keeping their tombstone rows",
+        )
         if name == "fetch":
             p.add_argument("--reindex", action="store_true", help="Force a fresh full index scan even when resuming pending downloads")
 
@@ -873,6 +1053,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--data-dir", type=Path, default=Path("data/rechtspraak"), help="Data directory (default: data/rechtspraak)")
     p_status.add_argument("--verify", action="store_true", help="Cross-check index.sqlite against XML files on disk")
     p_status.add_argument("--offline", action="store_true", help="Skip live count query against data.rechtspraak.nl")
+
+    p_purge = sub.add_parser(
+        "purge-withdrawn",
+        help="Delete local XML files for withdrawn decisions while keeping tombstone rows",
+    )
+    p_purge.add_argument("--data-dir", type=Path, default=Path("data/rechtspraak"), help="Data directory (default: data/rechtspraak)")
     return parser
 
 
@@ -890,6 +1076,9 @@ def main(argv: list[str] | None = None) -> int:
     data_dir: Path = args.data_dir
     xml_dir = data_dir / "xml"
     readonly = args.command == "status"
+    if args.command == "purge-withdrawn" and not (data_dir / "index.sqlite").exists():
+        print(f"No database at {data_dir / 'index.sqlite'}", file=sys.stderr)
+        return 1
     try:
         conn = open_db(data_dir, readonly=readonly)
     except FileNotFoundError as exc:
@@ -912,6 +1101,11 @@ def main(argv: list[str] | None = None) -> int:
             show_status(conn, xml_dir, verify=args.verify, offline=args.offline)
             return 0
 
+        if args.command == "purge-withdrawn":
+            purged = purge_withdrawn(conn, xml_dir)
+            log.info("Purged %d local XML files for withdrawn decisions", purged)
+            return 0
+
         if args.rate > 10.0:
             log.warning("Clamping --rate from %.1f to 10.0 (Rechtspraak Open Data limit)", args.rate)
             args.rate = 10.0
@@ -921,7 +1115,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "fetch":
             pending = conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE fetched_updated IS NULL OR fetched_updated != updated"
+                "SELECT COUNT(*) FROM decisions WHERE status = 'active' AND (fetched_updated IS NULL OR fetched_updated != updated)"
             ).fetchone()[0]
             last_full = get_state(conn, "last_full_index_at")
             index_in_progress = get_state(conn, "index_in_progress")
@@ -941,15 +1135,35 @@ def main(argv: list[str] | None = None) -> int:
                     )
 
             if need_index:
-                full_index_scan(conn, xml_dir, client)
+                full_index_scan(conn, xml_dir, client, purge=args.purge_withdrawn)
+            elif args.purge_withdrawn:
+                purged = purge_withdrawn(conn, xml_dir)
+                if purged:
+                    log.info("Purged %d local XML files for withdrawn decisions", purged)
 
             if not stop_event.is_set():
-                download_pending(conn, xml_dir, client, args.workers, stop_event, retry_failed=args.retry_failed)
+                download_pending(
+                    conn,
+                    xml_dir,
+                    client,
+                    args.workers,
+                    stop_event,
+                    retry_failed=args.retry_failed,
+                    purge=args.purge_withdrawn,
+                )
 
         elif args.command == "update":
-            incremental_index_update(conn, xml_dir, client)
+            incremental_index_update(conn, xml_dir, client, purge=args.purge_withdrawn)
             if not stop_event.is_set():
-                download_pending(conn, xml_dir, client, args.workers, stop_event, retry_failed=True)
+                download_pending(
+                    conn,
+                    xml_dir,
+                    client,
+                    args.workers,
+                    stop_event,
+                    retry_failed=True,
+                    purge=args.purge_withdrawn,
+                )
 
         return 130 if stop_event.is_set() else 0
     except InterruptedError:

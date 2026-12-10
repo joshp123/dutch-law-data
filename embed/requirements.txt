@@ -1,0 +1,10 @@
+# Core dependencies for the GPU embedding worker container.
+# PyTorch with CUDA 12.4 is installed separately in embed/Dockerfile via
+# https://download.pytorch.org/whl/cu124.
+pyarrow>=15.0
+numpy>=1.26
+sentence-transformers>=3.3
+transformers>=4.49
+accelerate>=1.0
+huggingface-hub>=0.27
+boto3>=1.34
